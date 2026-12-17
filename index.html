@@ -117,6 +117,15 @@
   .cutie-toggle:hover { border-color: #7c3aed; background: #ede9fe; }
   .cutie-toggle.on { background: #7c3aed; border-color: #6d28d9; transform: scale(1.15); }
 
+  /* 자동저장 상태 표시 */
+  .save-status {
+    text-align: center; min-height: 26px; margin-bottom: 10px;
+    font-size: 19px; font-weight: 500; transition: color 0.2s;
+  }
+  .save-status.saving { color: #7c3aed; }
+  .save-status.saved  { color: #059669; }
+  .save-status.error  { color: #dc2626; }
+
   /* 저장 버튼 */
   .submit-btn {
     width: 100%; padding: 18px; border-radius: 14px; border: none;
@@ -189,6 +198,8 @@
       </table>
     </div>
 
+    <div id="saveStatus" class="save-status"></div>
+
     <button class="submit-btn" id="submitBtn" onclick="submitData()">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
       구글 시트에 저장하기
@@ -219,6 +230,11 @@ let selectedClass = null;
 let selectedMonth = null;
 const studentData = {};
 
+// 자동저장 상태 관리
+let autoSaveTimer = null;
+let isSaving = false;
+let pendingSave = false;
+
 function init() {
   const grid = document.getElementById("classGrid");
   Object.keys(CLASSES).forEach(cls => {
@@ -243,9 +259,11 @@ function init() {
 }
 
 function selectClass(cls, btn) {
+  flushAutoSave();
   document.querySelectorAll(".class-btn").forEach(b => b.classList.remove("active"));
   btn.classList.add("active");
   selectedClass = cls;
+  setSaveStatus("");
   document.getElementById("step2").style.display = "block";
   document.getElementById("teacherName").textContent = CLASSES[cls].teacher + " 선생님";
   loadAndRender();
@@ -253,9 +271,11 @@ function selectClass(cls, btn) {
 }
 
 function selectMonth(m, btn) {
+  flushAutoSave();
   document.querySelectorAll(".month-btn").forEach(b => b.classList.remove("active"));
   btn.classList.add("active");
   selectedMonth = m;
+  setSaveStatus("");
   if (selectedClass) loadAndRender();
 }
 
@@ -307,7 +327,7 @@ function renderStudents(loadedData) {
   document.getElementById("noticeArea").innerHTML = `
     <div class="notice info">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-      <span><strong>${selectedClass} ${selectedMonth}</strong> 이전에 입력된 데이터를 불러왔습니다. 수정 후 저장하세요.</span>
+      <span><strong>${selectedClass} ${selectedMonth}</strong> 이전에 입력된 데이터를 불러왔습니다. 입력하면 자동으로 저장됩니다.</span>
     </div>`;
 }
 
@@ -354,6 +374,7 @@ function updateSticker(name, val) {
   if (!studentData[key][name]) studentData[key][name] = { sticker: "0", cutie: false };
   studentData[key][name].sticker = val;
   document.getElementById("sticker_" + name)?.classList.remove("error");
+  scheduleAutoSave(1500); // 입력 멈추고 1.5초 뒤 자동 저장
 }
 
 function validateSticker(name, el) {
@@ -367,21 +388,26 @@ function toggleCutie(name) {
   btn.classList.toggle("on");
   btn.textContent = studentData[key][name].cutie ? "🌟" : "☆";
   btn.title = "큐티상 " + (studentData[key][name].cutie ? "받음" : "미수여");
+  scheduleAutoSave(300); // 토글은 거의 즉시 저장
 }
 
 function resetToClassSelect() {
+  flushAutoSave();
   selectedClass = null;
+  setSaveStatus("");
   document.querySelectorAll(".class-btn").forEach(b => b.classList.remove("active"));
   document.getElementById("step2").style.display = "none";
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
-function submitData() {
-  if (!selectedClass || !selectedMonth) return;
+// ===== 저장 공통 로직 =====
+
+// 현재 선택된 반/월의 입력값을 모아서 rows 배열로 반환
+function collectRows() {
   const key = getKey();
   const data = studentData[key] || {};
   const cls = CLASSES[selectedClass];
-  const rows = cls.students.map(name => {
+  return cls.students.map(name => {
     const el = document.getElementById("sticker_" + name);
     const stickerVal = el && el.value !== "" ? Number(el.value) : Number(data[name]?.sticker ?? 0);
     return {
@@ -390,22 +416,80 @@ function submitData() {
       cutie: data[name]?.cutie ?? false
     };
   });
+}
 
-  const btn = document.getElementById("submitBtn");
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spin">↻</span> 저장 중...';
-
+// 실제로 구글 시트(GAS)에 전송
+function pushToSheet(rows) {
+  const cls = CLASSES[selectedClass];
   const params = new URLSearchParams({
     className: selectedClass,
     teacher: cls.teacher,
     month: selectedMonth,
     rows: JSON.stringify(rows)
   });
+  return fetch(GAS_URL + "?" + params.toString(), { method: "GET" }).then(r => r.json());
+}
 
-  fetch(GAS_URL + "?" + params.toString(), { method: "GET" })
-  .then(r => r.json())
+// 상태 표시 (saving / saved / error / 빈값)
+function setSaveStatus(state) {
+  const el = document.getElementById("saveStatus");
+  if (!el) return;
+  if (state === "saving") { el.textContent = "저장 중…"; el.className = "save-status saving"; }
+  else if (state === "saved") { el.textContent = "자동 저장됨 ✓"; el.className = "save-status saved"; }
+  else if (state === "error") { el.textContent = "자동 저장 실패 — 아래 버튼으로 다시 시도하세요"; el.className = "save-status error"; }
+  else { el.textContent = ""; el.className = "save-status"; }
+}
+
+// ===== 자동 저장 =====
+
+function scheduleAutoSave(delay) {
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(runAutoSave, delay);
+}
+
+// 대기 중인 자동저장을 즉시 실행 (반/월 전환 시 유실 방지)
+function flushAutoSave() {
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+    runAutoSave();
+  }
+}
+
+function runAutoSave() {
+  if (!selectedClass || !selectedMonth) return;
+  // 이미 저장 중이면, 끝난 뒤 한 번 더 저장하도록 예약
+  if (isSaving) { pendingSave = true; return; }
+
+  isSaving = true;
+  setSaveStatus("saving");
+
+  pushToSheet(collectRows())
+    .then(result => {
+      if (result.status === "ok") setSaveStatus("saved");
+      else setSaveStatus("error");
+    })
+    .catch(() => setSaveStatus("error"))
+    .finally(() => {
+      isSaving = false;
+      if (pendingSave) { pendingSave = false; runAutoSave(); }
+    });
+}
+
+// ===== 수동 저장 버튼 =====
+
+function submitData() {
+  if (!selectedClass || !selectedMonth) return;
+  clearTimeout(autoSaveTimer); // 예약된 자동저장과 겹치지 않도록
+
+  const btn = document.getElementById("submitBtn");
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spin">↻</span> 저장 중...';
+
+  pushToSheet(collectRows())
   .then(result => {
     if (result.status === "ok") {
+      setSaveStatus("");
       document.getElementById("noticeArea").innerHTML = `
         <div class="notice success">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
